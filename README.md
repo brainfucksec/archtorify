@@ -19,6 +19,8 @@ Transparent Proxy through Tor for Arch Linux
 
 In simple terms, with archtorify you can redirect all traffic of your Arch Linux operating system through the Tor Network.
 
+Archtorify saves and restores the rules managed by the selected `iptables` frontend directly with `iptables-save`/`iptables-restore`; it does not require `nft` or start `iptables.service`, so legacy iptables systems continue to work. On nftables-based systems, use the `iptables-nft` compatibility frontend. If `nftables.service` is active, `iptables --version` must report `(nf_tables)`. Clearnet restores the saved iptables rules and clears only archtorify-created compatibility tables that were absent from the snapshot; it does not flush native nftables tables. Do not uninstall while an archtorify session is active, because uninstalling would remove the saved recovery state. DNS is redirected through Tor by firewall rules; archtorify leaves `/etc/resolv.conf` and systemd-resolved configuration untouched.
+
 See: [ArchWiki: Tor - Transparent Torification](https://wiki.archlinux.org/title/Tor#Transparent_Torification)
 
 ## Getting started

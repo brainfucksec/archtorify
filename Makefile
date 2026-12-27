@@ -17,6 +17,10 @@ install:
 	install -Dm644 data/* $(DATA_DIR)/$(PROGRAM_NAME)/data
 
 uninstall:
+	@if [ -f "$(BACKUP_DIR)/$(PROGRAM_NAME)/backups/session/active" ]; then \
+		echo "Cannot uninstall while an archtorify session is active; run archtorify --clearnet first." >&2; \
+		exit 1; \
+	fi
 	rm -Rf $(PROGRAM_DIR)/$(PROGRAM_NAME)
 	rm -Rf $(DATA_DIR)/$(PROGRAM_NAME)
 	rm -Rf $(LICENSE_DIR)/$(PROGRAM_NAME)
