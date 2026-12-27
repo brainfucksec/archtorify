@@ -49,6 +49,7 @@ export reset="$(tput sgr0)"
 ## Directories
 readonly data_dir="/usr/share/archtorify/data"      # config files
 readonly backup_dir="/var/lib/archtorify/backups"   # backups
+readonly state_dir="${backup_dir}/session"
 
 
 ## Show program banner
@@ -106,8 +107,7 @@ print_version() {
 
 ## Replace system files
 #
-# Backup default system file to ${backup_dir}
-# Replace with file from ${data_dir}
+# Replace a system file with its archtorify version.
 #
 # Usage: replace_file <default_file> <new_file>
 #
@@ -118,15 +118,191 @@ replace_file() {
     local default_file="$1"
     local new_file="$2"
 
-    if ! cp "$1" "${backup_dir}/$2.backup" 2>/dev/null; then
-        die "can't backup '$1'"
-    fi
-
-    if ! cp "${data_dir}/$2" "$1" 2>/dev/null; then
+    if ! cp "${data_dir}/${new_file}" "${default_file}"; then
         die "can't set '$1'"
     fi
 }
 
+save_original_file() {
+    local original="$1"
+    local saved="$2"
+    local name="$3"
+
+    if [[ -e "${original}" || -L "${original}" ]]; then
+        if ! cp -a -- "${original}" "${saved}"; then
+            die "can't backup '${original}'"
+        fi
+        printf "%s\n" "yes" > "${state_dir}/${name}.exists"
+    else
+        printf "%s\n" "no" > "${state_dir}/${name}.exists"
+    fi
+}
+
+restore_original_file() {
+    local saved="$1"
+    local original="$2"
+    local name="$3"
+    local exists
+
+    IFS= read -r exists < "${state_dir}/${name}.exists" || return 1
+    if [[ "${exists}" == "yes" ]]; then
+        rm -f -- "${original}" || return 1
+        cp -a -- "${saved}" "${original}" || return 1
+    else
+        rm -f -- "${original}" || return 1
+    fi
+}
+
+clear_iptables_table() {
+    local table="$1"
+    local chain
+
+    if [[ "${table}" == "filter" ]]; then
+        for chain in INPUT FORWARD OUTPUT; do
+            iptables -P "${chain}" ACCEPT || return 1
+        done
+    fi
+
+    iptables -t "${table}" -F || return 1
+    iptables -t "${table}" -X || return 1
+}
+
+restore_iptables() {
+    local snapshot="${state_dir}/iptables.v4"
+    local current_rules
+    local table
+
+    iptables-restore < "${snapshot}" || return 1
+    current_rules="$(iptables-save)" || return 1
+
+    for table in nat filter; do
+        if ! grep -Fxq "*${table}" "${snapshot}" &&
+            grep -Fxq "*${table}" <<< "${current_rules}"; then
+            clear_iptables_table "${table}" || return 1
+        fi
+    done
+}
+
+restore_state() {
+    local ipv6_all
+    local ipv6_default
+    local tor_uid
+    local tor_gid
+    local tor_mode
+    local tor_path
+
+    [[ -f "${state_dir}/active" ]] || return 1
+
+    if systemctl is-active --quiet tor.service; then
+        systemctl stop tor.service || return 1
+    fi
+
+    restore_iptables || return 1
+    ip6tables-restore < "${state_dir}/iptables.v6" || return 1
+
+    restore_original_file "${state_dir}/torrc" /etc/tor/torrc torrc || return 1
+    restore_original_file "${state_dir}/tor.service" \
+        /usr/lib/systemd/system/tor.service tor_service || return 1
+    systemctl --system daemon-reload || return 1
+
+    if [[ -f "${state_dir}/resolv_conf.exists" ]]; then
+        restore_original_file "${state_dir}/resolv.conf" /etc/resolv.conf resolv_conf || return 1
+    fi
+
+    IFS= read -r ipv6_all < "${state_dir}/ipv6-all.state" || return 1
+    IFS= read -r ipv6_default < "${state_dir}/ipv6-default.state" || return 1
+    sysctl -w "net.ipv6.conf.all.disable_ipv6=${ipv6_all}" >/dev/null || return 1
+    sysctl -w "net.ipv6.conf.default.disable_ipv6=${ipv6_default}" >/dev/null || return 1
+
+    [[ -d /var/lib/tor && -s "${state_dir}/tor-data-metadata" ]] || return 1
+    while IFS= read -r -d '' tor_path &&
+        IFS= read -r -d '' tor_uid &&
+        IFS= read -r -d '' tor_gid &&
+        IFS= read -r -d '' tor_mode; do
+        tor_path="/var/lib/tor/${tor_path}"
+        if [[ -e "${tor_path}" || -L "${tor_path}" ]]; then
+            chown -h "${tor_uid}:${tor_gid}" -- "${tor_path}" || return 1
+            if [[ ! -L "${tor_path}" ]]; then
+                chmod "${tor_mode}" -- "${tor_path}" || return 1
+            fi
+        fi
+    done < "${state_dir}/tor-data-metadata"
+
+    rm -f -- "${state_dir}/active" || return 1
+    rm -rf -- "${state_dir}" || return 1
+}
+
+check_firewall_backend() {
+    local version
+    local command_name
+
+    for command_name in iptables iptables-save iptables-restore ip6tables-save ip6tables-restore; do
+        if ! hash "${command_name}" 2>/dev/null; then
+            die "required firewall command '${command_name}' is not installed"
+        fi
+    done
+
+    if systemctl is-active --quiet nftables.service; then
+        if ! version="$(iptables --version 2>&1)"; then
+            die "can't determine the iptables backend while nftables.service is active"
+        fi
+        if [[ "${version}" != *"(nf_tables)"* ]]; then
+            die "nftables.service is active, but iptables is not using the nftables backend; select iptables-nft"
+        fi
+    fi
+}
+
+save_state() {
+    if [[ -f "${state_dir}/active" ]]; then
+        die "an archtorify session is already active; run --clearnet first"
+    fi
+
+    rm -rf -- "${state_dir}"
+    if ! mkdir -m 700 -p "${state_dir}"; then
+        die "can't create state directory '${state_dir}'"
+    fi
+
+    save_original_file /etc/tor/torrc "${state_dir}/torrc" torrc
+    save_original_file /usr/lib/systemd/system/tor.service \
+        "${state_dir}/tor.service" tor_service
+
+    if ! iptables-save > "${state_dir}/iptables.v4"; then
+        die "can't save current IPv4 firewall rules"
+    fi
+    if ! ip6tables-save > "${state_dir}/iptables.v6"; then
+        die "can't save current IPv6 firewall rules"
+    fi
+    if ! sysctl -n net.ipv6.conf.all.disable_ipv6 > "${state_dir}/ipv6-all.state"; then
+        die "can't save current IPv6 setting"
+    fi
+    if ! sysctl -n net.ipv6.conf.default.disable_ipv6 > "${state_dir}/ipv6-default.state"; then
+        die "can't save current default IPv6 setting"
+    fi
+
+    if [[ ! -d /var/lib/tor ]]; then
+        die "Tor data directory /var/lib/tor does not exist"
+    fi
+    if ! find /var/lib/tor -depth -printf '%P\0%U\0%G\0%m\0' \
+        > "${state_dir}/tor-data-metadata"; then
+        die "can't save Tor data directory permissions"
+    fi
+
+    if ! touch "${state_dir}/active"; then
+        die "can't mark archtorify session active"
+    fi
+}
+
+rollback_start() {
+    local status=$?
+    trap - EXIT
+    if [[ -f "${state_dir}/active" ]]; then
+        printf "%s\n" "Startup failed; restoring the saved system state" >&2
+        if ! restore_state; then
+            printf "%s\n" "[ERROR] Automatic rollback failed; run archtorify --clearnet to retry" >&2
+        fi
+    fi
+    exit "${status}"
+}
 
 ## Configure general settings
 #
@@ -135,7 +311,7 @@ replace_file() {
 # - tor systemd service file: /usr/lib/systemd/system/tor.service
 # - tor configuration file: /etc/tor/torrc
 # - directory permissions: /var/lib/tor
-# - DNS settings: /etc/resolv.conf
+# - DNS requests are redirected to Tor by the firewall
 setup_general() {
     info "Check program settings"
 
@@ -166,7 +342,7 @@ setup_general() {
     # required:
     # -rwx------  tor tor
     # (700)
-    if [[ "$(stat -c '%U' /var/lib/tor)" != "tor" ]] &&
+    if [[ "$(stat -c '%U' /var/lib/tor)" != "tor" ]] ||
         [[ "$(stat -c '%a' /var/lib/tor)" != "700" ]]; then
 
         printf "%s\\n" "Set permissions of /var/lib/tor directory"
@@ -174,103 +350,32 @@ setup_general() {
         chmod -R 700 /var/lib/tor
     fi
 
-    # DNS settings: /etc/resolv.conf:
-    #
-    # write nameserver 127.0.0.1 to etc/resolv.conf file
-    # i.e. use Tor DNSPort
-    printf "%s\\n" "Configure resolv.conf file to use Tor DNSPort"
-
-    # backup current resolv.conf
-    if ! cp /etc/resolv.conf "${backup_dir}/resolv.conf.backup"; then
-        die "can't backup /etc/resolv.conf"
-    fi
-
-    # if systemd-resolved is used then /etc/resolv.conf is a symlink to
-    # /run/systemd/resolve/stub-resolv.conf, so remove it first.
-    if systemctl is-active systemd-resolved.service >/dev/null 2>&1; then
-        systemctl stop systemd-resolved.service
-        rm /etc/resolv.conf
-    fi
-
-    # write new nameserver
-    printf "%s\\n" "nameserver 127.0.0.1" > /etc/resolv.conf
-
     # reload systemd daemons for save changes
     printf  "%s\\n" "Reload systemd daemons"
-    systemctl --system daemon-reload
+    if ! systemctl --system daemon-reload; then
+        die "can't reload systemd daemons"
+    fi
 }
 
 
 ## iptables settings
 #
-# This function is used with args in start()/stop() functions
-# for set/restore iptables.
+# This function applies the archtorify firewall rules.
 #
 # Usage: setup_iptables <arg>
 #
 # function args:
 #       tor_proxy -> set rules for Tor transparent proxy
-#       default   -> restore default iptables
 setup_iptables() {
     case "$1" in
         tor_proxy)
             printf "%s\\n" "Set iptables rules"
 
-            ## Flush current iptables rules
-            iptables -F
-            iptables -X
-            iptables -t nat -F
-            iptables -t nat -X
-            iptables -P INPUT ACCEPT
-            iptables -P FORWARD ACCEPT
-            iptables -P OUTPUT ACCEPT
-
-            # copy /etc/iptables/iptables.rules file
-            if ! cp -f "${data_dir}/iptables.rules" /etc/iptables/iptables.rules 2>/dev/null; then
-                die "can't copy /etc/iptables/iptables.rules"
-            fi
-
-            # set new iptables rules
-            if ! iptables-restore < /etc/iptables/iptables.rules 2>/dev/null; then
+            if ! iptables-restore < "${data_dir}/iptables.rules"; then
                 die "can't set iptables rules"
             fi
-
-            # start iptables service
-            if ! systemctl start iptables 2>/dev/null; then
-                die "systemd error, exit!"
-            fi
-        ;;
-
-        # restore default
-        default)
-            printf "%s\\n" "Restore default iptables"
-
-            # flush iptables rules
-            iptables -F
-            iptables -X
-            iptables -t nat -F
-            iptables -t nat -X
-            iptables -P INPUT ACCEPT
-            iptables -P FORWARD ACCEPT
-            iptables -P OUTPUT ACCEPT
-
-            # rewrite default /etc/iptables.rules file
-            # ----------------------------------------
-            printf "# Empty iptables rule file
-*filter
-:INPUT ACCEPT [0:0]
-:FORWARD ACCEPT [0:0]
-:OUTPUT ACCEPT [0:0]
-COMMIT
-" > "/etc/iptables/iptables.rules"
-            # ----------------------------------------
-
-            printf "%s\\n" "Stop Tor service"
-            systemctl stop tor.service iptables
-
         ;;
     esac
-
 }
 
 
@@ -345,14 +450,20 @@ check_status() {
 ## Start transparent proxy through Tor
 start() {
     check_root
+    check_firewall_backend
 
     # Exit if tor.service is already active
-    if systemctl is-active tor.service >/dev/null 2>&1; then
+    if systemctl is-active tor.service >/dev/null 2>&1 ||
+        [[ -f "${state_dir}/active" ]]; then
         die "Tor service is already active, stop it first"
     fi
 
     banner
     sleep 2
+    save_state
+    trap rollback_start EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     setup_general
 
     printf "\\n"
@@ -360,18 +471,21 @@ start() {
 
     # disable IPv6
     printf "%s\\n" "Disable IPv6 with sysctl"
-    sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null 2>&1
-    sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null 2>&1
+    if ! sysctl -w net.ipv6.conf.all.disable_ipv6=1 >/dev/null; then
+        die "can't disable IPv6"
+    fi
+    if ! sysctl -w net.ipv6.conf.default.disable_ipv6=1 >/dev/null; then
+        die "can't disable default IPv6"
+    fi
+
+    # Apply the firewall before Tor starts so non-Tor traffic fails closed.
+    setup_iptables tor_proxy
 
     # start tor.service
     printf "%s\\n" "Start Tor service"
-
-    if ! systemctl start tor.service 2>/dev/null; then
+    if ! systemctl start tor.service; then
         die "can't start tor.service, exit!"
     fi
-
-    # iptables settings
-    setup_iptables tor_proxy
 
     # check program status
     printf "\\n"
@@ -379,6 +493,7 @@ start() {
 
     printf "\\n${b}${green}%s${reset} %s\\n" \
             "[OK]" "Transparent Proxy activated, your system is under Tor"
+    trap - EXIT INT TERM
 }
 
 
@@ -388,48 +503,17 @@ start() {
 stop() {
     check_root
 
-    # don't run function if tor.service is NOT running!
-    if systemctl is-active tor.service >/dev/null 2>&1; then
-        info "Stopping Transparent Proxy"
-
-        # restore default iptables rules
-        setup_iptables default
-
-        # restore /etc/resolv.conf:
-        printf "%s\\n" "Restore default DNS"
-
-        # if resolvconf is used restore the file with it
-        if hash resolvconf 2>/dev/null; then
-            resolvconf -u
-        # elif systemd-resolved is enabled restore symlink
-        # see: https://wiki.archlinux.org/title/Systemd-resolved#DNS
-        elif systemctl is-enabled systemd-resolved.service >/dev/null 2>&1; then
-            ln -rsf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
-            systemctl start systemd-resolved
-        else
-        # restore original file from ${backup_dir}
-            cp "${backup_dir}/resolv.conf.backup" /etc/resolv.conf
-        fi
-
-        # enable IPv6
-        printf "%s\\n" "Enable IPv6"
-        sysctl -w net.ipv6.conf.all.disable_ipv6=0 >/dev/null 2>&1
-        sysctl -w net.ipv6.conf.default.disable_ipv6=0 >/dev/null 2>&1
-
-        # restore default /etc/tor/torrc
-        printf "%s\\n" "Restore default /etc/tor/torrc"
-        cp "${backup_dir}/torrc.backup" /etc/tor/torrc
-
-        # restore default /usr/lib/systemd/system/tor.service
-        printf "%s\\n" "Restore default /usr/lib/systemd/system/tor.service"
-
-        cp "${backup_dir}/tor.service.backup" /usr/lib/systemd/system/tor.service
-
-        printf "\\n${b}${green}%s${reset} %s\\n" "[-]" "Transparent Proxy stopped"
-        exit 0
-    else
-        die "Tor service is not running! exit"
+    if [[ ! -f "${state_dir}/active" ]]; then
+        die "no saved archtorify state found; refusing to reset system settings"
     fi
+
+    info "Restoring saved system state"
+    if ! restore_state; then
+        die "could not fully restore the saved system state; backups were kept for retry"
+    fi
+
+    printf "\\n${b}${green}%s${reset} %s\\n" "[-]" "Transparent Proxy stopped"
+    exit 0
 }
 
 
