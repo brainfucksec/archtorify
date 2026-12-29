@@ -41,6 +41,3 @@ See: [ArchWiki: Tor - Transparent Torification](https://wiki.archlinux.org/title
 
 * "Tor" is a trademark of The Tor Project, Inc.. Please see: https://www.torproject.org
 
----
-42HrxGUKPzNNJKFguPfFhXQajwNDnhLbogy6EWexWw9Sh5pTumVk7dkcD2PB4MuFgD1m8rnaR3pr1g852BWUTpXaTo9rQyr
-```
