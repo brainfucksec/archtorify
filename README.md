@@ -42,23 +42,5 @@ See: [ArchWiki: Tor - Transparent Torification](https://wiki.archlinux.org/title
 * "Tor" is a trademark of The Tor Project, Inc.. Please see: https://www.torproject.org
 
 ---
-
-## Donations
-
-Please donate a little to support my projects:
-
-**Bitcoin**
-
-![.](img/bitcoin.png)
-
-```
-19vqscjZcpa22qScPoQEuHJyyiyKokZ6C3
-```
-
-**Monero**
-
-![.](img/monero.png)
-
-```
 42HrxGUKPzNNJKFguPfFhXQajwNDnhLbogy6EWexWw9Sh5pTumVk7dkcD2PB4MuFgD1m8rnaR3pr1g852BWUTpXaTo9rQyr
 ```
